@@ -189,7 +189,11 @@ impl AnimationSession {
                 style,
                 direction,
                 position: || {
-                    if !io::stdout().is_terminal() {
+                    // position() retries event-reader errors indefinitely. Check
+                    // initialization before entering raw mode or sending a query.
+                    if !io::stdout().is_terminal()
+                        || crossterm::event::poll(Duration::ZERO).is_err()
+                    {
                         return None;
                     }
                     crossterm::cursor::position()

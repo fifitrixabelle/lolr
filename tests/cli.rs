@@ -664,8 +664,10 @@ fn generate_completion_outputs_shell_script() {
 fn animated_pty(
     files: &[&Path],
     input: &[u8],
+    stdin_file: Option<&Path>,
     mut respond: impl FnMut(&[u8]) -> Option<Vec<u8>>,
 ) -> Vec<u8> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -691,6 +693,8 @@ fn animated_pty(
         },
         0
     );
+    let redirected_input = stdin_file.map(|path| fs::File::open(path).unwrap());
+    let input_fd = redirected_input.as_ref().map(AsRawFd::as_raw_fd);
     let mut child = unsafe {
         Command::new(assert_cmd::cargo::cargo_bin("lolr"))
             .args(["--no-config", "--force", "-a", "-d", "2", "-s", "10000"])
@@ -699,6 +703,11 @@ fn animated_pty(
                 libc::close(master);
                 if libc::login_tty(slave) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if let Some(fd) = input_fd {
+                    if libc::dup2(fd, libc::STDIN_FILENO) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             })
@@ -753,7 +762,7 @@ fn animation_does_not_replay_a_file_that_wraps_from_the_current_column() {
     fs::write(&first, "AAAAAAAA").unwrap();
     fs::write(&second, "BBBBBBBB").unwrap();
     let mut answered = 0;
-    let output = animated_pty(&[&first, &second], b"", |output| {
+    let output = animated_pty(&[&first, &second], b"", None, |output| {
         let queries = output
             .windows(4)
             .filter(|bytes| *bytes == b"\x1b[6n")
@@ -788,7 +797,7 @@ fn animation_preserves_ansi_controls_across_files() {
     let second = directory.path().join("second");
     fs::write(&first, "\x1b]0;first\n").unwrap();
     fs::write(&second, "second\x07X\n").unwrap();
-    let output = animated_pty(&[&first, &second], b"", |output| {
+    let output = animated_pty(&[&first, &second], b"", None, |output| {
         output.ends_with(b"\x1b[6n").then(|| b"\x1b[1;1R".to_vec())
     });
     // The PTY expands the input's LF to CRLF, but no color/cursor codes may
@@ -805,7 +814,7 @@ fn animation_preserves_ansi_controls_across_files() {
 fn terminal_input_is_not_consumed_by_cursor_queries() {
     let mut injected = false;
     let mut eof_sent = false;
-    let output = animated_pty(&[], b"FIRST\n", |output| {
+    let output = animated_pty(&[], b"FIRST\n", None, |output| {
         if !injected && output.ends_with(b"\x1b[6n") {
             injected = true;
             return Some(b"SECOND\n\x1b[1;1R".to_vec());
@@ -825,6 +834,54 @@ fn terminal_input_is_not_consumed_by_cursor_queries() {
         "SECOND must be colored: {output:?}"
     );
     assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_stdin_animation_reads_cursor_reply_from_the_terminal() {
+    let mut input = NamedTempFile::new().unwrap();
+    input.write_all(b"hello\n").unwrap();
+    let output = animated_pty(&[], b"", Some(input.path()), |output| {
+        output.ends_with(b"\x1b[6n").then(|| b"\x1b[1;1R".to_vec())
+    });
+    assert_eq!(
+        output
+            .windows(4)
+            .filter(|bytes| *bytes == b"mh\x1b[")
+            .count(),
+        2
+    );
+    assert!(output.ends_with(b"\x1b[0m\x1b[?25h"));
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_stdin_without_a_cursor_reply_falls_back_once() {
+    let mut input = NamedTempFile::new().unwrap();
+    input.write_all(b"hello\nagain\n").unwrap();
+    let output = animated_pty(&[], b"", Some(input.path()), |_| None);
+    assert_eq!(
+        output
+            .windows(4)
+            .filter(|bytes| *bytes == b"\x1b[6n")
+            .count(),
+        1
+    );
+    assert_eq!(
+        output
+            .windows(4)
+            .filter(|bytes| *bytes == b"mh\x1b[")
+            .count(),
+        1
+    );
+    assert_eq!(
+        output
+            .windows(4)
+            .filter(|bytes| *bytes == b"mg\x1b[")
+            .count(),
+        1
+    );
+    assert!(output.ends_with(b"\x1b[0m\x1b[?25h"));
 }
 
 #[cfg(unix)]
