@@ -71,7 +71,12 @@ Set `NO_COLOR` to a nonempty value to suppress color by default; `--force` or
 bypasses config, so use `--preview --force` to color captured previews.
 
 Animation processes input one line at a time. Lines too wide to redraw safely
-are colored once, without animation. For repeated frames it prepares ANSI
+from the current cursor column are colored once, without animation. lolr queries
+the cursor position before animating a line; if the terminal does not report it,
+the remaining input is colored once. Input read directly from a terminal is
+colored once to keep cursor queries from consuming typed text. Lines inside
+multiline ANSI controls are also rendered once, preserving the controls.
+For repeated frames it prepares ANSI
 controls and grapheme widths once per line. It checks terminal width between
 frames and schedules frames against elapsed time.
 
@@ -85,7 +90,7 @@ Run `cargo run --release --example bench_render` to measure the renderer on
 ASCII and on a repeatable mix of text, ANSI styling, tabs, and Unicode, in both
 truecolor and 256-color modes, including longer mixed lines, with fresh buffers,
 reused output, and reused parser scratch buffers. It also measures dark and
-light background contrast adjustment.
+light background contrast adjustment, plus streaming ANSI-state tracking.
 
 Run `cargo run --release --example bench_animation` to compare repeated rendering
 with preparing each line once, including preparation cost, for 1, 2, 6, and 12
@@ -234,6 +239,10 @@ for (offset, line) in ["Hello", "world!"].iter().enumerate() {
 }
 ```
 
+Use `Renderer::render_stream_into` with byte slices to preserve ANSI controls
+that span input lines. It retains control state between calls and passes invalid
+UTF-8 lines through unchanged. Start a new `Renderer` for an independent stream.
+
 `render_line_styled_into` provides output-buffer reuse without retaining parser
 scratch buffers. For repeated rendering of the same text, `PreparedLine` also
 caches parsed controls and grapheme widths; colors are recomputed for each offset:
@@ -266,6 +275,11 @@ let opts = AnimateOpts {
 
 animate("Animated text", &opts)?;
 ```
+
+Animation functions return an `InvalidInput` error for non-finite or nonpositive
+speeds, zero frames, or timing that cannot fit in a `std::time::Duration`.
+For several readers forming one stream, `AnimationSession` retains ANSI state
+between readers; call `finish()` after the final reader, including after errors.
 
 ## License
 

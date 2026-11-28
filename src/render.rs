@@ -1,5 +1,6 @@
 use crate::color::{rgb_to_256, Rgb};
 use crate::gradient::{gradient_color, Gradient, Palette};
+use anstyle_parse::state::{state_change, State};
 use anstyle_parse::{Params, Parser, Perform};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -489,11 +490,46 @@ pub fn render_line_styled_into(
 }
 
 /// Reuses ANSI and Unicode scratch buffers when rendering successive lines.
-/// Each call starts with fresh terminal parsing and color state.
+/// `render_into` starts fresh; `render_stream_into` preserves control state.
 #[derive(Debug, Default)]
 pub struct Renderer {
     pending: Vec<u8>,
     text_run: Vec<u8>,
+    stream_state: ControlState,
+}
+
+/// Track control boundaries without buffering the contents of multiline strings.
+#[derive(Debug, Default)]
+pub(crate) struct ControlState(State);
+
+impl ControlState {
+    pub(crate) fn advance(&mut self, bytes: &[u8]) -> usize {
+        let mut prefix = if self.0 == State::Ground {
+            0
+        } else {
+            bytes.len()
+        };
+        if self.0 == State::Ground && !bytes.contains(&0x1b) {
+            return 0;
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            // UTF-8 bytes cannot introduce or terminate a 7-bit ANSI control.
+            if byte.is_ascii() {
+                let (state, _) = state_change(self.0, byte);
+                if state != State::Anywhere {
+                    self.0 = state;
+                }
+            }
+            if prefix == bytes.len() && self.0 == State::Ground {
+                prefix = index + 1;
+            }
+        }
+        prefix
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0 != State::Ground
+    }
 }
 
 impl Renderer {
@@ -506,6 +542,7 @@ impl Renderer {
         style: &RenderStyle,
         output: &mut Vec<u8>,
     ) {
+        self.stream_state = ControlState::default();
         let mut performer = Colorize::new(line, offset, opts, style, output);
         if is_plain_ascii(line) {
             performer.render_plain_ascii(line);
@@ -516,6 +553,33 @@ impl Renderer {
         performer.render_parsed(line);
         self.pending = performer.pending;
         self.text_run = performer.text_run;
+    }
+
+    /// Render one streamed line, retaining ANSI control state between calls.
+    /// Invalid UTF-8 lines pass through unchanged. Use a new renderer for a new stream.
+    pub fn render_stream_into(
+        &mut self,
+        line: &[u8],
+        offset: f64,
+        opts: &RenderOpts,
+        style: &RenderStyle,
+        output: &mut Vec<u8>,
+    ) {
+        let prefix = self.stream_state.advance(line);
+        match std::str::from_utf8(line) {
+            Ok(text) => {
+                let state = std::mem::take(&mut self.stream_state);
+                self.render_into(&text[prefix..], offset, opts, style, output);
+                self.stream_state = state;
+                if prefix > 0 {
+                    output.splice(..0, line[..prefix].iter().copied());
+                }
+            }
+            Err(_) => {
+                output.clear();
+                output.extend_from_slice(line);
+            }
+        }
     }
 }
 

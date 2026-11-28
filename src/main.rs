@@ -11,8 +11,8 @@ use crossterm::style::ResetColor;
 use crossterm::QueueableCommand;
 
 use lolr::{
-    animate_reader_styled_until, render_line_styled, AnimateOpts, AnimationDirection, Background,
-    Gradient, RenderOpts, RenderStyle, Renderer,
+    render_line_styled, AnimateOpts, AnimationDirection, AnimationSession, Background, Gradient,
+    RenderOpts, RenderStyle, Renderer,
 };
 
 mod config;
@@ -54,7 +54,7 @@ struct Args {
     #[arg(short = 'S', long, default_value_t = DEFAULT_SEED)]
     seed: u64,
 
-    /// Enable psychedelics
+    /// Animate safely redrawable lines (file or piped input)
     #[arg(short, long, conflicts_with = "no_animate")]
     animate: bool,
 
@@ -415,14 +415,17 @@ fn run() -> Result<(), CliError> {
             invert: render_opts.invert,
         };
         let mut line_offset = seed;
-        return with_inputs(&args.files, |input| {
+        let reads_terminal_stdin = io::stdin().is_terminal()
+            && (args.files.is_empty() || args.files.iter().any(|path| path == "-"));
+        let mut session = AnimationSession::new(!reads_terminal_stdin);
+        let result = with_inputs(&args.files, |input| {
             if INTERRUPTED.load(Ordering::Relaxed) {
                 return Ok(());
             }
             if !args.continuous {
                 line_offset = seed;
             }
-            animate_reader_styled_until(
+            session.animate_reader_styled_until(
                 input,
                 &animate_opts,
                 &style,
@@ -431,17 +434,26 @@ fn run() -> Result<(), CliError> {
                 || INTERRUPTED.load(Ordering::Relaxed),
             )
         });
+        return result.and(session.finish().map_err(CliError::Io));
     }
 
     let mut stdout = stdout.lock();
     let mut offset = seed;
+    let mut renderer = Renderer::default();
     let render_result = if is_stdout_tty {
         with_inputs(&args.files, |input| {
             // Ruby lolcat restarts the seeded gradient for each input source.
             if !args.continuous {
                 offset = seed;
             }
-            render_stream(input, &mut stdout, &render_opts, &style, &mut offset)
+            render_stream(
+                input,
+                &mut stdout,
+                &render_opts,
+                &style,
+                &mut offset,
+                &mut renderer,
+            )
         })
     } else {
         let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut stdout);
@@ -449,7 +461,14 @@ fn run() -> Result<(), CliError> {
             if !args.continuous {
                 offset = seed;
             }
-            render_stream(input, &mut writer, &render_opts, &style, &mut offset)
+            render_stream(
+                input,
+                &mut writer,
+                &render_opts,
+                &style,
+                &mut offset,
+                &mut renderer,
+            )
         });
         let flush_result = writer.flush().map_err(CliError::Io);
         result.and(flush_result)
@@ -579,10 +598,10 @@ fn render_stream(
     opts: &RenderOpts,
     style: &RenderStyle,
     offset: &mut f64,
+    renderer: &mut Renderer,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     let mut rendered = Vec::new();
-    let mut renderer = Renderer::default();
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Ok(());
@@ -592,12 +611,7 @@ fn render_stream(
             return Ok(());
         }
         *offset += 1.0;
-        match std::str::from_utf8(&line) {
-            Ok(text) => {
-                renderer.render_into(text, *offset, opts, style, &mut rendered);
-                output.write_all(&rendered)?
-            }
-            Err(_) => output.write_all(&line)?,
-        }
+        renderer.render_stream_into(&line, *offset, opts, style, &mut rendered);
+        output.write_all(&rendered)?;
     }
 }

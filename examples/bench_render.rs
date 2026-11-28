@@ -32,13 +32,22 @@ fn main() {
                         compact,
                         ..RenderStyle::default()
                     };
-                    for reuse in ["fresh", "output", "scratch"] {
+                    for reuse in ["fresh", "output", "scratch", "stream"] {
                         let mut output = Vec::new();
                         let mut renderer = Renderer::default();
                         let start = Instant::now();
                         let mut output_bytes = 0;
                         for line in 0..iterations {
-                            output_bytes += if reuse == "scratch" {
+                            output_bytes += if reuse == "stream" {
+                                renderer.render_stream_into(
+                                    black_box(sample.as_bytes()),
+                                    line as f64,
+                                    black_box(&opts),
+                                    black_box(&style),
+                                    &mut output,
+                                );
+                                black_box(&output).len()
+                            } else if reuse == "scratch" {
                                 renderer.render_into(
                                     black_box(sample),
                                     line as f64,

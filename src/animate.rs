@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Cursor, Write};
+use std::io::{self, BufRead, Cursor, IsTerminal, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::gradient::Gradient;
 use crate::render::{
-    filter_replayed_animation_controls, PreparedLine, RenderOpts, RenderStyle, Renderer,
+    filter_replayed_animation_controls, ControlState, PreparedLine, RenderOpts, RenderStyle,
+    Renderer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
@@ -137,6 +138,103 @@ struct AnimationRun<'a> {
     opts: &'a AnimateOpts,
     style: &'a RenderStyle,
     direction: AnimationDirection,
+    position: fn() -> Option<usize>,
+    session: &'a mut AnimationSession,
+    cleanup: bool,
+}
+
+/// An animation stream spanning multiple input readers.
+/// Call `finish` after the last reader, including after errors, to restore the terminal.
+/// Cursor queries must be disabled when a reader consumes terminal stdin, because
+/// querying the terminal could consume those input bytes.
+#[derive(Debug)]
+pub struct AnimationSession {
+    renderer: Renderer,
+    controls: ControlState,
+    query_cursor: bool,
+    started: bool,
+    position_available: bool,
+}
+
+impl AnimationSession {
+    pub fn new(query_cursor: bool) -> Self {
+        Self {
+            renderer: Renderer::default(),
+            controls: ControlState::default(),
+            query_cursor,
+            started: false,
+            position_available: true,
+        }
+    }
+
+    /// Animate a reader as part of this stream without resetting control state.
+    pub fn animate_reader_styled_until<R, C>(
+        &mut self,
+        input: &mut R,
+        opts: &AnimateOpts,
+        style: &RenderStyle,
+        direction: AnimationDirection,
+        line_offset: &mut f64,
+        cancelled: C,
+    ) -> io::Result<()>
+    where
+        R: BufRead + ?Sized,
+        C: Fn() -> bool,
+    {
+        animate_reader_to(
+            &mut io::stdout(),
+            input,
+            AnimationRun {
+                opts,
+                style,
+                direction,
+                position: || {
+                    if !io::stdout().is_terminal() {
+                        return None;
+                    }
+                    crossterm::cursor::position()
+                        .ok()
+                        .map(|(column, _)| column as usize)
+                },
+                session: self,
+                cleanup: false,
+            },
+            line_offset,
+            thread::sleep,
+            cancelled,
+            || terminal::size().ok().map(|(columns, _)| columns as usize),
+        )
+    }
+
+    /// Restore terminal colors and cursor visibility after the stream.
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.finish_to(&mut io::stdout())
+    }
+
+    fn finish_to(&mut self, output: &mut impl Write) -> io::Result<()> {
+        if !self.started {
+            return Ok(());
+        }
+        self.started = false;
+        output
+            .queue(ResetColor)
+            .and_then(|output| output.queue(Show))
+            .and_then(Write::flush)
+    }
+}
+
+fn frame_duration(opts: &AnimateOpts) -> io::Result<Duration> {
+    let invalid = || {
+        io::Error::new(io::ErrorKind::InvalidInput, "animation needs a finite positive speed and a representable duration of at least one frame")
+    };
+    if !opts.speed.is_finite() || opts.speed <= 0.0 || opts.duration == 0 {
+        return Err(invalid());
+    }
+    let duration = Duration::try_from_secs_f64(1.0 / opts.speed).map_err(|_| invalid())?;
+    duration
+        .checked_mul(opts.duration - 1)
+        .ok_or_else(invalid)?;
+    Ok(duration)
 }
 
 fn animate_reader_to<W, R, S, C, Z>(
@@ -156,7 +254,7 @@ where
     Z: FnMut() -> Option<usize>,
 {
     let opts = run.opts;
-    let frame_duration = Duration::from_secs_f64(1.0 / opts.speed);
+    let frame_duration = frame_duration(opts)?;
 
     let render_opts = RenderOpts {
         gradient: opts.gradient,
@@ -166,19 +264,38 @@ where
         invert: opts.invert,
     };
 
-    stdout.queue(Hide)?;
+    let session = run.session;
     let animation_result = (|| {
+        if !session.started {
+            session.started = true;
+            stdout.queue(Hide)?;
+        }
         let mut input_line = Vec::new();
         let mut rendered = Vec::new();
-        let mut renderer = Renderer::default();
         loop {
+            if cancelled() {
+                return Ok(());
+            }
             input_line.clear();
             if input.read_until(b'\n', &mut input_line)? == 0 {
                 break;
             }
+            if cancelled() {
+                return Ok(());
+            }
+            *line_offset += 1.0;
+            let continued_control = session.controls.is_pending();
+            session.controls.advance(&input_line);
+            let stream_safe = !continued_control && !session.controls.is_pending();
             let Ok(input_text) = std::str::from_utf8(&input_line) else {
-                *line_offset += 1.0;
-                stdout.write_all(&input_line)?;
+                session.renderer.render_stream_into(
+                    &input_line,
+                    *line_offset,
+                    &render_opts,
+                    run.style,
+                    &mut rendered,
+                );
+                stdout.write_all(&rendered)?;
                 stdout.flush()?;
                 continue;
             };
@@ -188,69 +305,81 @@ where
                 .strip_suffix("\r\n")
                 .or_else(|| input_text.strip_suffix('\n'))
                 .unwrap_or(input_text);
-            *line_offset += 1.0;
-            if !line.is_empty() {
-                let redraw_width = columns()
-                    .and_then(|columns| line_redraw_width(line).filter(|&width| width < columns));
-                if let Some(redraw_width) = redraw_width {
-                    stdout.queue(SavePosition)?;
-                    let replay_line = filter_replayed_animation_controls(line);
-                    let prepared =
-                        (opts.duration > 1).then(|| PreparedLine::new(replay_line.as_ref()));
-                    let same_replay = line == replay_line.as_ref();
-                    let started = Instant::now();
-                    for frame in 1..=opts.duration {
+            let redraw = if stream_safe
+                && session.query_cursor
+                && session.position_available
+                && !line.is_empty()
+            {
+                columns().and_then(|columns| {
+                    let width = line_redraw_width(line).filter(|&width| width < columns)?;
+                    let start = (run.position)();
+                    session.position_available = start.is_some();
+                    let start = start?;
+                    (start.checked_add(width)? < columns).then_some((start, width))
+                })
+            } else {
+                None
+            };
+            if let Some((start_column, redraw_width)) = redraw {
+                stdout.queue(SavePosition)?;
+                let replay_line = filter_replayed_animation_controls(line);
+                let prepared = (opts.duration > 1).then(|| PreparedLine::new(replay_line.as_ref()));
+                let same_replay = line == replay_line.as_ref();
+                let started = Instant::now();
+                for frame in 1..=opts.duration {
+                    if cancelled() {
+                        return Ok(());
+                    }
+                    if frame > 1 {
+                        let elapsed = frame_duration * (frame - 1);
+                        if let Some(deadline) = started.checked_add(elapsed) {
+                            sleep(deadline.saturating_duration_since(Instant::now()));
+                        }
                         if cancelled() {
                             return Ok(());
                         }
-                        if frame > 1 {
-                            let elapsed = frame_duration.mul_f64((frame - 1) as f64);
-                            if let Some(deadline) = started.checked_add(elapsed) {
-                                sleep(deadline.saturating_duration_since(Instant::now()));
-                            }
-                            if columns().is_none_or(|columns| redraw_width >= columns) {
-                                break;
-                            }
+                        if columns().is_none_or(|columns| start_column + redraw_width >= columns) {
+                            break;
                         }
-                        stdout
-                            .queue(RestorePosition)?
-                            .queue(Clear(ClearType::UntilNewLine))?;
-                        let phase = frame as f64 * opts.spread;
-                        let offset = match run.direction {
-                            AnimationDirection::Forward => *line_offset + phase,
-                            AnimationDirection::Reverse => *line_offset - phase,
-                        };
-                        let frame_line = if frame == 1 {
-                            line
-                        } else {
-                            replay_line.as_ref()
-                        };
-                        if let Some(prepared) =
-                            prepared.as_ref().filter(|_| frame > 1 || same_replay)
-                        {
-                            prepared.render_into(offset, &render_opts, run.style, &mut rendered);
-                        } else {
-                            renderer.render_into(
-                                frame_line,
-                                offset,
-                                &render_opts,
-                                run.style,
-                                &mut rendered,
-                            );
-                        }
-                        stdout.write_all(&rendered)?;
-                        stdout.flush()?;
                     }
-                } else {
-                    renderer.render_into(
-                        line,
-                        *line_offset,
-                        &render_opts,
-                        run.style,
-                        &mut rendered,
-                    );
+                    stdout
+                        .queue(RestorePosition)?
+                        .queue(Clear(ClearType::UntilNewLine))?;
+                    let phase = frame as f64 * opts.spread;
+                    let offset = match run.direction {
+                        AnimationDirection::Forward => *line_offset + phase,
+                        AnimationDirection::Reverse => *line_offset - phase,
+                    };
+                    let frame_line = if frame == 1 {
+                        line
+                    } else {
+                        replay_line.as_ref()
+                    };
+                    if let Some(prepared) = prepared.as_ref().filter(|_| frame > 1 || same_replay) {
+                        prepared.render_into(offset, &render_opts, run.style, &mut rendered);
+                    } else {
+                        session.renderer.render_into(
+                            frame_line,
+                            offset,
+                            &render_opts,
+                            run.style,
+                            &mut rendered,
+                        );
+                    }
                     stdout.write_all(&rendered)?;
+                    stdout.flush()?;
                 }
+            } else {
+                session.renderer.render_stream_into(
+                    &input_line,
+                    *line_offset,
+                    &render_opts,
+                    run.style,
+                    &mut rendered,
+                );
+                stdout.write_all(&rendered)?;
+                stdout.flush()?;
+                continue;
             }
             if had_crlf {
                 stdout.write_all(b"\r\n")?;
@@ -263,11 +392,11 @@ where
     })();
 
     // Always attempt to restore terminal state on ordinary I/O errors.
-    let cleanup_result = stdout
-        .queue(ResetColor)
-        .and_then(|stdout| stdout.queue(Show))
-        .and_then(Write::flush);
-    animation_result.and(cleanup_result)
+    if run.cleanup {
+        animation_result.and(session.finish_to(stdout))
+    } else {
+        animation_result
+    }
 }
 
 pub fn animate(text: &str, opts: &AnimateOpts) -> io::Result<()> {
@@ -276,12 +405,23 @@ pub fn animate(text: &str, opts: &AnimateOpts) -> io::Result<()> {
 
 /// Animate until all frames have rendered or `cancelled` becomes true.
 /// Terminal colors and cursor visibility are restored in either case.
+/// Invalid speeds or unrepresentable animation durations return `InvalidInput`.
 pub fn animate_until<C>(text: &str, opts: &AnimateOpts, cancelled: C) -> io::Result<()>
 where
     C: Fn() -> bool,
 {
     let mut input = Cursor::new(text.as_bytes());
-    animate_reader_until(&mut input, opts, cancelled)
+    let mut session = AnimationSession::new(true);
+    let mut offset = opts.seed;
+    let result = session.animate_reader_styled_until(
+        &mut input,
+        opts,
+        &RenderStyle::default(),
+        AnimationDirection::Forward,
+        &mut offset,
+        cancelled,
+    );
+    result.and(session.finish())
 }
 
 /// Animate input as lines arrive, without buffering the complete stream.
@@ -314,19 +454,10 @@ where
     R: BufRead + ?Sized,
     C: Fn() -> bool,
 {
-    animate_reader_to(
-        &mut io::stdout(),
-        input,
-        AnimationRun {
-            opts,
-            style,
-            direction,
-        },
-        line_offset,
-        thread::sleep,
-        cancelled,
-        || terminal::size().ok().map(|(columns, _)| columns as usize),
-    )
+    let mut session = AnimationSession::new(!io::stdin().is_terminal());
+    let result =
+        session.animate_reader_styled_until(input, opts, style, direction, line_offset, cancelled);
+    result.and(session.finish())
 }
 
 #[cfg(test)]
@@ -350,6 +481,9 @@ mod tests {
                 opts,
                 style: &RenderStyle::default(),
                 direction: AnimationDirection::Forward,
+                position: || Some(0),
+                session: &mut AnimationSession::new(true),
+                cleanup: true,
             },
             &mut offset,
             sleep,
@@ -440,6 +574,100 @@ mod tests {
         )
         .unwrap();
         assert!(output.ends_with(b"\x1b[0m\x1b[?25h"));
+    }
+
+    #[test]
+    fn cancellation_stops_all_input_paths_before_reading() {
+        for input in [b"A\rB\n".as_slice(), b"\xff\n", b"\n", b"too wide\n"] {
+            let mut input = Cursor::new(input);
+            let mut output = Vec::new();
+            animate_default(
+                &mut output,
+                &mut input,
+                &AnimateOpts::default(),
+                |_| {},
+                || true,
+                Some(4),
+            )
+            .unwrap();
+            assert_eq!(input.position(), 0);
+            assert!(output.ends_with(b"\x1b[0m\x1b[?25h"));
+            assert!(!output.contains(&b'A'));
+        }
+    }
+
+    #[test]
+    fn invalid_animation_timing_returns_error_without_terminal_output() {
+        for speed in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, 1e-19] {
+            let mut output = Vec::new();
+            let opts = AnimateOpts {
+                speed,
+                ..AnimateOpts::default()
+            };
+            let result = animate_default(
+                &mut output,
+                &mut Cursor::new("x"),
+                &opts,
+                |_| {},
+                || false,
+                Some(80),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn multiline_controls_render_once_and_animation_resumes_afterward() {
+        for control in [
+            b"\x1b]0;first\nsecond\x07".as_slice(),
+            b"\x1bPfirst\n\xff\nsecond\x1b\\",
+        ] {
+            let input = [control, b"X\nY\n"].concat();
+            let mut output = Vec::new();
+            let opts = AnimateOpts {
+                duration: 2,
+                ..AnimateOpts::default()
+            };
+            animate_default(
+                &mut output,
+                &mut Cursor::new(input),
+                &opts,
+                |_| {},
+                || false,
+                Some(80),
+            )
+            .unwrap();
+            assert!(output.windows(control.len()).any(|bytes| bytes == control));
+            assert_eq!(output.iter().filter(|&&byte| byte == b'X').count(), 1);
+            assert_eq!(output.iter().filter(|&&byte| byte == b'Y').count(), 2);
+            assert!(output.ends_with(b"\x1b[0m\x1b[?25h"));
+        }
+    }
+
+    #[test]
+    fn unknown_cursor_position_disables_redraw() {
+        let mut output = Vec::new();
+        animate_reader_to(
+            &mut output,
+            &mut Cursor::new("A\nB\n"),
+            AnimationRun {
+                opts: &AnimateOpts::default(),
+                style: &RenderStyle::default(),
+                direction: AnimationDirection::Forward,
+                position: || None,
+                session: &mut AnimationSession::new(true),
+                cleanup: true,
+            },
+            &mut 0.0,
+            |_| {},
+            || false,
+            || Some(80),
+        )
+        .unwrap();
+        assert_eq!(output.iter().filter(|&&byte| byte == b'A').count(), 1);
+        assert_eq!(output.iter().filter(|&&byte| byte == b'B').count(), 1);
+        assert!(!output.windows(2).any(|bytes| bytes == b"\x1b8"));
     }
 
     #[test]
@@ -563,6 +791,9 @@ mod tests {
                 opts: &opts,
                 style: &RenderStyle::default(),
                 direction: AnimationDirection::Reverse,
+                position: || Some(0),
+                session: &mut AnimationSession::new(true),
+                cleanup: true,
             },
             &mut offset,
             |_| {},
@@ -649,6 +880,9 @@ mod tests {
                             opts: &opts,
                             style: &style,
                             direction,
+                            position: || Some(0),
+                            session: &mut AnimationSession::new(true),
+                            cleanup: true,
                         },
                         &mut offset,
                         |_| {},
@@ -697,6 +931,9 @@ mod tests {
                 opts: &opts,
                 style: &RenderStyle::default(),
                 direction: AnimationDirection::Forward,
+                position: || Some(0),
+                session: &mut AnimationSession::new(true),
+                cleanup: true,
             },
             &mut offset,
             |_| {},

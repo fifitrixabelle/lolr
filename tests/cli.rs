@@ -294,6 +294,29 @@ fn force_preserves_missing_final_newline() {
 }
 
 #[test]
+fn forced_stream_preserves_multiline_ansi_controls() {
+    for control in [
+        b"\x1b[3\n1m".as_slice(),
+        b"\x1b]0;first\nsecond\x07",
+        b"\x1bPfirst\nsecond\x1b\\",
+        b"\x1b]0;first\n\xff\nsecond\x07",
+    ] {
+        let input = [control, b"X\n"].concat();
+        for compact in [false, true] {
+            let mut command = lolr();
+            command.args(["--no-config", "--force", "--truecolor", "--seed", "1"]);
+            if compact {
+                command.arg("--compact");
+            }
+            let output = command.write_stdin(input.as_slice()).assert().success();
+            let output = &output.get_output().stdout;
+            assert!(output.starts_with(control), "{output:?}");
+            assert!(output[control.len()..].starts_with(b"\x1b[38;2;"));
+        }
+    }
+}
+
+#[test]
 fn no_color_mode_is_byte_transparent() {
     let input = vec![0xff, 0xfe, b'b', b'i', b'n', b'a', b'r', b'y', 0x00];
     lolr()
@@ -635,6 +658,173 @@ fn generate_completion_outputs_shell_script() {
         .success()
         .stdout(predicate::str::contains("_lolr"));
     assert!(!config_home.path().join("lolr/config.toml").exists());
+}
+
+#[cfg(unix)]
+fn animated_pty(
+    files: &[&Path],
+    input: &[u8],
+    mut respond: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> Vec<u8> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use std::{ptr, thread};
+
+    let mut master = 0;
+    let mut slave = 0;
+    let mut size = libc::winsize {
+        ws_row: 2,
+        ws_col: 10,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut size,
+            )
+        },
+        0
+    );
+    let mut child = unsafe {
+        Command::new(assert_cmd::cargo::cargo_bin("lolr"))
+            .args(["--no-config", "--force", "-a", "-d", "2", "-s", "10000"])
+            .args(files)
+            .pre_exec(move || {
+                libc::close(master);
+                if libc::login_tty(slave) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .spawn()
+            .unwrap()
+    };
+    unsafe {
+        libc::close(slave);
+        let flags = libc::fcntl(master, libc::F_GETFL);
+        libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        assert_eq!(
+            libc::write(master, input.as_ptr().cast(), input.len()),
+            input.len() as isize
+        );
+    }
+    let mut output = Vec::new();
+    let started = Instant::now();
+    let status = loop {
+        let mut bytes = [0; 4096];
+        let count = unsafe { libc::read(master, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if count > 0 {
+            output.extend_from_slice(&bytes[..count as usize]);
+            if let Some(reply) = respond(&output) {
+                assert_eq!(
+                    unsafe { libc::write(master, reply.as_ptr().cast(), reply.len()) },
+                    reply.len() as isize
+                );
+            }
+        } else if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("animation did not finish");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    unsafe {
+        libc::close(master);
+    }
+    assert!(status.success());
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn animation_does_not_replay_a_file_that_wraps_from_the_current_column() {
+    let directory = TempDir::new().unwrap();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    fs::write(&first, "AAAAAAAA").unwrap();
+    fs::write(&second, "BBBBBBBB").unwrap();
+    let mut answered = 0;
+    let output = animated_pty(&[&first, &second], b"", |output| {
+        let queries = output
+            .windows(4)
+            .filter(|bytes| *bytes == b"\x1b[6n")
+            .count();
+        if answered < queries {
+            let reply = if answered == 0 {
+                b"\x1b[1;1R"
+            } else {
+                b"\x1b[1;9R"
+            };
+            answered += 1;
+            Some(reply.to_vec())
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        output
+            .windows(4)
+            .filter(|bytes| *bytes == b"mB\x1b[")
+            .count(),
+        8,
+        "{output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn animation_preserves_ansi_controls_across_files() {
+    let directory = TempDir::new().unwrap();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    fs::write(&first, "\x1b]0;first\n").unwrap();
+    fs::write(&second, "second\x07X\n").unwrap();
+    let output = animated_pty(&[&first, &second], b"", |output| {
+        output.ends_with(b"\x1b[6n").then(|| b"\x1b[1;1R".to_vec())
+    });
+    // The PTY expands the input's LF to CRLF, but no color/cursor codes may
+    // appear inside the OSC string.
+    let control = b"\x1b]0;first\r\nsecond\x07";
+    assert!(
+        output.windows(control.len()).any(|bytes| bytes == control),
+        "{output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_input_is_not_consumed_by_cursor_queries() {
+    let mut injected = false;
+    let mut eof_sent = false;
+    let output = animated_pty(&[], b"FIRST\n", |output| {
+        if !injected && output.ends_with(b"\x1b[6n") {
+            injected = true;
+            return Some(b"SECOND\n\x1b[1;1R".to_vec());
+        }
+        if !eof_sent && output.windows(4).any(|bytes| bytes == b"mT\x1b[") {
+            eof_sent = true;
+            return Some(if injected {
+                b"\x04".to_vec()
+            } else {
+                b"SECOND\n\x04".to_vec()
+            });
+        }
+        None
+    });
+    assert!(
+        output.windows(4).any(|bytes| bytes == b"mN\x1b["),
+        "SECOND must be colored: {output:?}"
+    );
+    assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
 }
 
 #[cfg(unix)]

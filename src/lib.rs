@@ -54,7 +54,7 @@ pub mod render;
 
 pub use animate::{
     animate, animate_line, animate_reader_styled_until, animate_reader_until, animate_until,
-    AnimateOpts, AnimationDirection,
+    AnimateOpts, AnimationDirection, AnimationSession,
 };
 pub use color::{rainbow_color, rgb_to_256, Rgb};
 pub use gradient::{gradient_color, Gradient, Palette, ParseGradientError};
