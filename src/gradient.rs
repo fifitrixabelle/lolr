@@ -116,7 +116,7 @@ impl Palette {
             .iter()
             .map(|hex| {
                 let digits = hex.strip_prefix('#').ok_or("expected #RRGGBB")?;
-                if digits.len() != 6 {
+                if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err("expected #RRGGBB");
                 }
                 let value = u32::from_str_radix(digits, 16).map_err(|_| "expected #RRGGBB")?;
@@ -505,6 +505,30 @@ mod tests {
         for gradient in Gradient::ALL {
             assert_eq!(Gradient::from_name(gradient.as_str()), Some(gradient));
         }
+    }
+
+    #[test]
+    fn palette_hex_colors_require_six_ascii_hex_digits() {
+        for color in [
+            "#+12345", "#+fffff", "#12345g", "#12345", "#1234567", "#é1234",
+        ] {
+            assert!(
+                Palette::from_hex(&[color.into(), "#000000".into()]).is_err(),
+                "{color}"
+            );
+        }
+        let palette = Palette::from_hex(&["#aBcDeF".into(), "#000000".into()]).unwrap();
+        assert_eq!(
+            palette.colors,
+            vec![
+                Rgb {
+                    r: 171,
+                    g: 205,
+                    b: 239
+                },
+                Rgb { r: 0, g: 0, b: 0 }
+            ]
+        );
     }
 
     #[test]

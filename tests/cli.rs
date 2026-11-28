@@ -35,7 +35,7 @@ fn lolr() -> LolrCommand {
 }
 
 fn lolr_with_config_home(config_home: &Path) -> Command {
-    let mut command = Command::cargo_bin("lolr").unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("lolr"));
     command.env("XDG_CONFIG_HOME", config_home);
     command.env_remove("NO_COLOR");
     command
@@ -595,16 +595,18 @@ fn contrast_can_be_overridden_and_does_not_combine_with_invert() {
 
 #[test]
 fn invalid_palette_is_rejected_with_its_name() {
-    let config_home = tempfile::tempdir().unwrap();
-    write_config(
-        config_home.path(),
-        "[palettes]\ncandy = [\"#bad\", \"#0000ff\"]\n",
-    );
-    lolr_with_config_home(config_home.path())
-        .write_stdin("A\n")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("palettes.candy"));
+    for color in ["#bad", "#+12345"] {
+        let config_home = tempfile::tempdir().unwrap();
+        write_config(
+            config_home.path(),
+            &format!("[palettes]\ncandy = [\"{color}\", \"#0000ff\"]\n"),
+        );
+        lolr_with_config_home(config_home.path())
+            .write_stdin("A\n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("palettes.candy"));
+    }
 }
 
 #[test]
@@ -637,7 +639,7 @@ fn resolves_config_via_appdata_when_home_is_unset() {
     let expected = appdata.join("lolr/config.toml");
     fs::write(&expected, "force = true\n").unwrap();
 
-    let mut command = assert_cmd::Command::cargo_bin("lolr").unwrap();
+    let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("lolr"));
     command.env_remove("XDG_CONFIG_HOME");
     command.env_remove("HOME");
     command.env_remove("LOLR_CONFIG");
@@ -696,7 +698,7 @@ fn animated_pty(
     let redirected_input = stdin_file.map(|path| fs::File::open(path).unwrap());
     let input_fd = redirected_input.as_ref().map(AsRawFd::as_raw_fd);
     let mut child = unsafe {
-        Command::new(assert_cmd::cargo::cargo_bin("lolr"))
+        Command::new(assert_cmd::cargo::cargo_bin!("lolr"))
             .args(["--no-config", "--force", "-a", "-d", "2", "-s", "10000"])
             .args(files)
             .pre_exec(move || {
@@ -907,7 +909,7 @@ fn sigint_stops_interactive_lolr_and_restores_terminal() {
         0
     );
 
-    let bin_path = assert_cmd::cargo::cargo_bin("lolr");
+    let bin_path = assert_cmd::cargo::cargo_bin!("lolr");
     let mut child = unsafe {
         Command::new(bin_path)
             .pre_exec(move || {
